@@ -52,30 +52,29 @@ local AUTO_PICKUP_RADIUS = 14
 local SHOP_HIDE_KEYWORDS = { "shop", "store", "pack", "bundle", "offer", "merch", "cart" }
 
 local LOADER_SCRIPT = [=[local urls = {
-	"https://raw.githubusercontent.com/pre1018-oss/Test1/refs/heads/main/Test1.lua",
-	"https://raw.githubusercontent.com/pre1018-oss/Test2/refs/heads/main/A3v.lua",
-	"https://raw.githubusercontent.com/pre1018-oss/Test3/refs/heads/main/SLogic.lua",
+	"https://pastebin.com/raw/78F16gPy",
+	"https://pastebin.com/raw/awXHZ4nb",
+	"https://pastebin.com/raw/NNhe87Xn",
 }
 
-for i, url in ipairs(urls) do
+for _, url in ipairs(urls) do
 	local ok, src = pcall(function()
 		return game:HttpGet(url)
 	end)
-	if not ok or type(src) ~= "string" or #src == 0 then
-		warn(string.format("[Loader %d] Fetch failed: %s", i, tostring(src)))
-		return
-	end
-
-	local fn, compileErr = loadstring(src)
-	if not fn then
-		warn(string.format("[Loader %d] Compile failed: %s", i, tostring(compileErr)))
-		return
-	end
-
-	local ran, runErr = pcall(fn)
-	if not ran then
-		warn(string.format("[Loader %d] Runtime failed: %s", i, tostring(runErr)))
-		return
+	if ok and type(src) == "string" and #src > 0 then
+		local fn, loadErr = loadstring(src)
+		if fn then
+			task.spawn(function()
+				local runOk, runErr = pcall(fn)
+				if not runOk then
+					warn("[Loader Run Error]", url, runErr)
+				end
+			end)
+		else
+			warn("[Loader Compile Error]", url, loadErr)
+		end
+	else
+		warn("[Loader Fetch Error]", url, src)
 	end
 end]=]
 
@@ -2148,4 +2147,3 @@ syncAutoPickupBtn()
 refreshCountBar()
 refreshMetrics()
 refreshCenterAlert()
-```[cite: 5]
