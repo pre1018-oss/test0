@@ -8,10 +8,21 @@ local CoreGui = game:GetService("CoreGui")
 local TeleportService = game:GetService("TeleportService")
 local Stats = game:GetService("Stats")
 local Workspace = game:GetService("Workspace")
+local VirtualUser = game:GetService("VirtualUser")
 
 local player = Players.LocalPlayer
 if not player then return end
 local playerGui = player:WaitForChild("PlayerGui")
+
+-- [0] 실행 시 20분 튕김 방지 (별도 토글 없음)
+pcall(function()
+	player.Idled:Connect(function()
+		pcall(function()
+			VirtualUser:CaptureController()
+			VirtualUser:ClickButton2(Vector2.new())
+		end)
+	end)
+end)
 
 -- 아이폰 계산기 팔레트 기준
 local C_BLACK = Color3.fromRGB(0, 0, 0)
@@ -26,82 +37,63 @@ local C_YELLOW = Color3.fromRGB(255, 214, 10)
 local C_WHITE = Color3.fromRGB(255, 255, 255)
 local C_ORANGE = Color3.fromRGB(255, 159, 10)
 local C_GRAY = Color3.fromRGB(142, 142, 148)
+local C_DARK_TEXT = Color3.fromRGB(72, 72, 76)
 local C_ONLINE = Color3.fromRGB(74, 222, 128)
-
-local PLAYER_COLOR_PALETTE = {
-	Color3.fromRGB(100, 210, 255),
-	Color3.fromRGB(125, 240, 165),
-	Color3.fromRGB(255, 214, 102),
-	Color3.fromRGB(255, 138, 128),
-	Color3.fromRGB(198, 156, 255),
-	Color3.fromRGB(255, 179, 102),
-	Color3.fromRGB(115, 232, 222),
-	Color3.fromRGB(255, 148, 214),
-	Color3.fromRGB(178, 224, 118),
-	Color3.fromRGB(146, 178, 255),
-}
 
 local DOCK_TRANSPARENCY = 0
 local BASE_BAR_H = 30
 local BAR_H = math.round(BASE_BAR_H * 1.15) -- 35
 local MENU_GAP = 4
 local NOTCH_RADIUS = 16
+local COMPACT_MENU_H = 148 -- HUB / SET 공통 콤팩트 높이
 local ALERT_DURATION = 5.0
 local AUTO_PICKUP_RADIUS = 14
 
+local SHOP_HIDE_KEYWORDS = { "shop", "store", "pack", "bundle", "offer", "merch", "cart" }
+
 local LOADER_SCRIPT = [=[local urls = {
-	"https://raw.githubusercontent.com/pre1018-oss/Test1/refs/heads/main/Test1.lua",
-	"https://raw.githubusercontent.com/pre1018-oss/Test2/refs/heads/main/A3v.lua",
-	"https://raw.githubusercontent.com/pre1018-oss/Test3/refs/heads/main/SLogic.lua",
+	"https://pastebin.com/raw/78F16gPy",
+	"https://pastebin.com/raw/awXHZ4nb",
+	"https://pastebin.com/raw/NNhe87Xn",
 }
 
-for i, url in ipairs(urls) do
+for _, url in ipairs(urls) do
 	local ok, src = pcall(function()
 		return game:HttpGet(url)
 	end)
-	if not ok or type(src) ~= "string" or #src == 0 then
-		warn(string.format("[Loader %d] Fetch failed: %s", i, tostring(src)))
-		return
-	end
-
-	local fn, compileErr = loadstring(src)
-	if not fn then
-		warn(string.format("[Loader %d] Compile failed: %s", i, tostring(compileErr)))
-		return
-	end
-
-	local ran, runErr = pcall(fn)
-	if not ran then
-		warn(string.format("[Loader %d] Runtime failed: %s", i, tostring(runErr)))
-		return
+	if ok and type(src) == "string" and #src > 0 then
+		local fn, loadErr = loadstring(src)
+		if fn then
+			task.spawn(function()
+				local runOk, runErr = pcall(fn)
+				if not runOk then
+					warn("[Loader Run Error]", url, runErr)
+				end
+			end)
+		else
+			warn("[Loader Compile Error]", url, loadErr)
+		end
+	else
+		warn("[Loader Fetch Error]", url, src)
 	end
 end]=]
 
 local isDestroyed = false
 local expanded = false
-local activeMainTab = "HUB" -- "HUB" | "PLAYER" | "SET" | "CHAT"
+local activeMainTab = "HUB" -- "HUB" | "PLAYER" | "SET"
 local autoPickupEnabled = false
 local activeInspectUid = nil
 local logFilter = "ALL" -- "ALL" | "KILLS" | "DEATHS"
-local chatMode = "ALL" -- "ALL" | "CHAT" | "DM" (단일 선택)
-local chatSearchQuery = ""
-local chatPlayerFilterUids = {} -- 중복 선택 필터링
-local chatPlayerPickerOpen = false
-local expandedChatIds = {}
-local chatSeq = 0
 local combatSearchQuery = ""
 local activeTween = nil
 local tweenToken = 0
 local joinSeq = 0
 local alertQueue = {}
 local activeAlert = nil
-local chatLogs = {}
-local chatSeenKeys = {}
-local playerColorCache = {}
-local hasUnreadDm = false
 local promptDebounce = {}
 local thumbCache = {}
 local thumbFetching = {}
+local friendCache = {}
 local playerRecords = {}
 local selectedUids = {}
 local preAddedUids = {}
@@ -111,6 +103,7 @@ local charAddedConns = {}
 local searchQuery = ""
 local buttonFlashTokens = {}
 local isResolvingPreAdd = false
+local lastBlackoutTap = 0
 
 local function copyText(txt)
 	local okCopy = false
@@ -182,19 +175,19 @@ local function formatDuration(seconds)
 	return string.format("%dm %ds", m, s % 60)
 end
 
-local function getPlayerColor(uid, sender)
-	local key = (uid and uid > 0) and ("u:" .. tostring(uid)) or ("s:" .. string.lower(tostring(sender or "")))
-	if playerColorCache[key] then
-		return playerColorCache[key]
+local function isFriendUserId(uid)
+	if not uid or uid <= 0 or uid == player.UserId then return false end
+	if friendCache[uid] ~= nil then
+		return friendCache[uid] == true
 	end
-	local hash = 2166136261
-	for i = 1, #key do
-		hash = bit32.bxor(hash, string.byte(key, i))
-		hash = (hash * 16777619) % 4294967296
+	local ok, res = pcall(function()
+		return player:IsFriendsWith(uid)
+	end)
+	if ok then
+		friendCache[uid] = (res == true)
+		return res == true
 	end
-	local color = PLAYER_COLOR_PALETTE[(hash % #PLAYER_COLOR_PALETTE) + 1]
-	playerColorCache[key] = color
-	return color
+	return false
 end
 
 local function resolveTargetToUserId(raw)
@@ -215,46 +208,7 @@ local function resolveTargetToUserId(raw)
 	return nil, nil, "NOT FOUND"
 end
 
-local function stripRichText(raw)
-	local s = tostring(raw or "")
-	if s == "" then return "" end
-	local hasFullTrans = string.find(string.lower(s), "transparency%s*=%s*['\"]?1%.?0?['\"]?") ~= nil
-	s = s:gsub("<%s*br%s*/?%s*>", " ")
-	s = s:gsub("</?%s*font[^>]*>", "")
-	s = s:gsub("</?%s*mark[^>]*>", "")
-	s = s:gsub("</?%s*[buis][^>]*>", "")
-	s = s:gsub("<[^>]+>", "")
-	s = s:gsub("&lt;", "<"):gsub("&gt;", ">"):gsub("&amp;", "&"):gsub("&quot;", '"')
-	s = s:gsub("^%s+", ""):gsub("%s+$", "")
-	if hasFullTrans and #s <= 4 then
-		return ""
-	end
-	if string.find(string.lower(s), "transparency=", 1, true) or string.find(string.lower(s), "rbxasset://fonts", 1, true) then
-		return ""
-	end
-	return s
-end
-
-local function isOwnUi(inst)
-	if not inst then return false end
-	local ok, full = pcall(function() return inst:GetFullName() end)
-	if not ok or not full then return false end
-	return string.find(full, "ValentineDmTestDock", 1, true) ~= nil
-		or string.find(full, "ValentineMenuGui", 1, true) ~= nil
-		or string.find(full, "ValentineLogoToggle", 1, true) ~= nil
-		or string.find(full, "ValentineMacDock", 1, true) ~= nil
-end
-
-local function isClockOrBadgeText(s)
-	s = tostring(s or ""):gsub("^%s+", ""):gsub("%s+$", "")
-	if s == "" then return true end
-	if s:match("^%d+$") then return true end
-	if s:match("^%d%d?:%d%d(:%d%d)?$") then return true end
-	if s:match("^%d+/%d+$") then return true end
-	return false
-end
-
-for _, name in ipairs({ "ValentineDmTestDock", "ValentineMenuGui", "ValentineLogoToggle", "ValentineMacDock" }) do
+for _, name in ipairs({ "ValentineDmTestDock", "ValentineMenuGui", "ValentineLogoToggle", "ValentineMacDock", "ValentineBlackOutGui" }) do
 	for _, root in ipairs({ playerGui, CoreGui }) do
 		pcall(function()
 			local old = root:FindFirstChild(name)
@@ -263,17 +217,48 @@ for _, name in ipairs({ "ValentineDmTestDock", "ValentineMenuGui", "ValentineLog
 	end
 end
 
-local function disableBlur(inst)
-	if inst and inst:IsA("BlurEffect") then
-		pcall(function() inst.Enabled = false end)
+local function isProtectedOwnGui(inst)
+	if not inst then return false end
+	local ok, full = pcall(function() return string.lower(inst:GetFullName()) end)
+	if not ok or not full then return false end
+	return string.find(full, "valentine", 1, true) ~= nil
+end
+
+local function scrubBlurEffects()
+	for _, inst in ipairs(Lighting:GetDescendants()) do
+		if inst:IsA("BlurEffect") and inst.Enabled then
+			pcall(function() inst.Enabled = false end)
+		end
+	end
+end
+
+local function hideCornerShopCards(root)
+	if not root then return end
+	for _, desc in ipairs(root:GetDescendants()) do
+		if not isProtectedOwnGui(desc) and (desc:IsA("ImageLabel") or desc:IsA("ImageButton") or desc:IsA("Frame")) then
+			local nameLower = string.lower(desc.Name)
+			local pathLower = string.lower(desc:GetFullName())
+			local matched = false
+			for _, kw in ipairs(SHOP_HIDE_KEYWORDS) do
+				if string.find(nameLower, kw, 1, true) or string.find(pathLower, kw, 1, true) then
+					matched = true
+					break
+				end
+			end
+			if matched and desc.Visible then
+				pcall(function() desc.Visible = false end)
+			end
+		end
 	end
 end
 
 pcall(function()
-	for _, inst in ipairs(Lighting:GetDescendants()) do
-		disableBlur(inst)
-	end
-	Lighting.DescendantAdded:Connect(disableBlur)
+	scrubBlurEffects()
+	Lighting.DescendantAdded:Connect(function(inst)
+		if inst:IsA("BlurEffect") then
+			pcall(function() inst.Enabled = false end)
+		end
+	end)
 end)
 
 local function getViewport()
@@ -293,6 +278,13 @@ local function getMenuHeight()
 	local vp = getViewport()
 	local avail = vp.Y - (BAR_H + MENU_GAP + 14)
 	return math.clamp(avail, 220, 440)
+end
+
+local function getTargetMenuHeight(tab)
+	if tab == "PLAYER" then
+		return getMenuHeight()
+	end
+	return COMPACT_MENU_H
 end
 
 local function addCombatRow(rec, kind, counterpart, detail)
@@ -320,8 +312,6 @@ local function readLeaderboardKills(plr)
 end
 
 local centerBtn
-local refreshChatView
-local syncHubBadges
 local refreshInspectCard
 
 local function refreshCenterAlert()
@@ -358,137 +348,6 @@ local function enqueueSelectedAlert(uid, text, color)
 	enqueueAlert(text, color)
 end
 
-local function normalizeChatKey(kind, uid, sender, text)
-	local actorKey = (uid and uid > 0) and tostring(uid) or string.lower(tostring(sender or ""))
-	return tostring(kind or "CHAT") .. "\0" .. actorKey .. "\0" .. tostring(text or "")
-end
-
-local function parseExplicitSenderBody(raw)
-	local s = stripRichText(raw)
-	if s == "" or isClockOrBadgeText(s) or s:match("^%d%d?:%d%d") then
-		return nil, nil
-	end
-	local sender, body = s:match("^%[?([^%]:]+)%]?%s*:%s*(.+)$")
-	if not sender or not body then return nil, nil end
-	sender = sender:gsub("^%s+", ""):gsub("%s+$", "")
-	body = body:gsub("^%s+", ""):gsub("%s+$", "")
-	if sender == "" or body == "" or #sender > 32 then return nil, nil end
-	if isClockOrBadgeText(sender) or isClockOrBadgeText(body) then return nil, nil end
-	return sender, body
-end
-
-local function pushPlayerMessage(rawText, uid, senderName, kindOverride)
-	local kind = (kindOverride == "DM") and "DM" or "CHAT"
-	local cleanText = stripRichText(rawText)
-	if cleanText == "" or isClockOrBadgeText(cleanText) then return end
-
-	local resolvedUid = tonumber(uid) or 0
-	local sender = stripRichText(senderName or "")
-
-	if resolvedUid > 0 then
-		local plr = Players:GetPlayerByUserId(resolvedUid)
-		if sender == "" then
-			sender = plr and plr.DisplayName or tostring(resolvedUid)
-		end
-		local pSender, pBody = parseExplicitSenderBody(cleanText)
-		if pBody and (pSender == sender or (plr and (pSender == plr.Name or pSender == plr.DisplayName))) then
-			cleanText = pBody
-		end
-	else
-		local pSender, pBody = parseExplicitSenderBody(cleanText)
-		if not pSender or not pBody then
-			return
-		end
-		sender = pSender
-		cleanText = pBody
-		local matched = Players:FindFirstChild(sender)
-		if matched then
-			resolvedUid = matched.UserId
-			sender = matched.DisplayName
-		end
-	end
-
-	if sender == "" or cleanText == "" then return end
-
-	local ts = formatClock(os.time())
-	local key = normalizeChatKey(kind, resolvedUid, sender, cleanText)
-	if chatSeenKeys[key] then return end
-	chatSeenKeys[key] = true
-
-	chatSeq += 1
-	table.insert(chatLogs, 1, {
-		id = chatSeq,
-		time = ts,
-		userId = resolvedUid,
-		sender = sender,
-		text = cleanText,
-		kind = kind,
-		color = getPlayerColor(resolvedUid, sender),
-	})
-
-	if kind == "DM" and resolvedUid ~= player.UserId then
-		hasUnreadDm = true
-		if syncHubBadges then syncHubBadges() end
-		enqueueAlert(string.format("DM %s", sender), C_ORANGE)
-	end
-
-	if refreshChatView and expanded and activeMainTab == "CHAT" then
-		refreshChatView()
-	end
-end
-
-local function pruneInvalidChatLogs()
-	for i = #chatLogs, 1, -1 do
-		local item = chatLogs[i]
-		if not item
-			or item.kind == "SYS"
-			or isClockOrBadgeText(item.text)
-			or isClockOrBadgeText(item.sender)
-		then
-			if item then
-				expandedChatIds[item.id] = nil
-				chatSeenKeys[normalizeChatKey(item.kind, item.userId, item.sender, item.text)] = nil
-			end
-			table.remove(chatLogs, i)
-		else
-			item.color = getPlayerColor(item.userId, item.sender)
-		end
-	end
-end
-
-local function scanChatGuiRoot(root)
-	if not root then return end
-	for _, desc in ipairs(root:GetDescendants()) do
-		if desc:IsA("TextLabel") and desc.Visible and desc.TextTransparency < 0.85 and not isOwnUi(desc) then
-			local n = string.lower(desc.Name)
-			local anc = string.lower(desc:GetFullName())
-			local isChatArea = string.find(anc, "experiencechat", 1, true)
-				or string.find(anc, "chatscroll", 1, true)
-				or string.find(anc, "bubblechat", 1, true)
-				or string.find(anc, "defaultchatsystem", 1, true)
-			local isJunkName = string.find(n, "channel", 1, true)
-				or string.find(n, "badge", 1, true)
-				or string.find(n, "unread", 1, true)
-				or string.find(n, "count", 1, true)
-				or string.find(n, "time", 1, true)
-				or string.find(n, "clock", 1, true)
-				or string.find(n, "placeholder", 1, true)
-
-			if isChatArea and not isJunkName then
-				local sender, body = parseExplicitSenderBody(desc.Text)
-				if sender and body and #body <= 400 then
-					pushPlayerMessage(body, 0, sender, "CHAT")
-				end
-			end
-		end
-	end
-end
-
-local function syncGameChatFeed()
-	pcall(function() scanChatGuiRoot(playerGui) end)
-	pcall(function() scanChatGuiRoot(CoreGui) end)
-end
-
 local function preAddPlayerByUserId(uid, knownName)
 	if not uid or uid <= 0 then return nil end
 	selectedUids[uid] = true
@@ -516,6 +375,7 @@ local function preAddPlayerByUserId(uid, knownName)
 		displayName = knownName or ("@" .. tostring(uid)),
 		online = false,
 		preAdded = true,
+		isFriend = isFriendUserId(uid),
 		joinOrder = joinSeq,
 		joinedAtWall = nil,
 		joinedAtClock = nil,
@@ -554,6 +414,7 @@ local function recordPlayer(plr, online, isInitialRoster)
 	local nowWall = os.time()
 	local nowClock = os.clock()
 	local prev = playerRecords[uid]
+	local friendFlag = isFriendUserId(uid)
 
 	if not seenUserIds[uid] then
 		seenUserIds[uid] = true
@@ -568,6 +429,7 @@ local function recordPlayer(plr, online, isInitialRoster)
 			displayName = plr.DisplayName or (plr.Name or tostring(uid)),
 			online = online,
 			preAdded = false,
+			isFriend = friendFlag,
 			joinOrder = joinSeq,
 			joinedAtWall = initial and nil or nowWall,
 			joinedAtClock = initial and nil or nowClock,
@@ -580,12 +442,17 @@ local function recordPlayer(plr, online, isInitialRoster)
 		}
 		playerRecords[uid] = prev
 		if not initial and online then
-			enqueueSelectedAlert(uid, string.format("%s JOINED", prev.displayName), C_ONLINE)
+			if friendFlag then
+				enqueueAlert(string.format("%s FRIEND JOINED", prev.displayName), C_ONLINE)
+			else
+				enqueueSelectedAlert(uid, string.format("%s JOINED", prev.displayName), C_ONLINE)
+			end
 		end
 	else
 		local wasPreAdded = (prev.preAdded == true)
 		prev.name = plr.Name or prev.name
 		prev.displayName = plr.DisplayName or prev.displayName
+		prev.isFriend = friendFlag
 		if online and not prev.online then
 			joinSeq += 1
 			prev.joinOrder = joinSeq
@@ -604,7 +471,9 @@ local function recordPlayer(plr, online, isInitialRoster)
 			if lbKills ~= nil then prev.lastKills = lbKills end
 			preAddedUids[uid] = nil
 
-			if wasPreAdded or selectedUids[uid] then
+			if friendFlag then
+				enqueueAlert(string.format("%s FRIEND JOINED", prev.displayName), C_ONLINE)
+			elseif wasPreAdded or selectedUids[uid] then
 				enqueueAlert(string.format("%s JOINED", prev.displayName), C_ONLINE)
 			end
 		elseif (not online) and prev.online then
@@ -630,23 +499,18 @@ local function getPlaySeconds(rec)
 	return base
 end
 
-local function resolveAttackerFromHumanoid(plr, char, hum)
-	local candidates = {}
-	if hum then
-		table.insert(candidates, hum:FindFirstChild("creator"))
-		table.insert(candidates, hum:FindFirstChild("LastAttacker"))
-		table.insert(candidates, hum:FindFirstChild("Attacker"))
-		table.insert(candidates, hum:GetAttribute("Creator"))
-		table.insert(candidates, hum:GetAttribute("LastAttacker"))
-		table.insert(candidates, hum:GetAttribute("AttackerUserId"))
-	end
-	if char then
-		table.insert(candidates, char:FindFirstChild("creator"))
-		table.insert(candidates, char:GetAttribute("Creator"))
-		table.insert(candidates, char:GetAttribute("LastAttacker"))
-		table.insert(candidates, char:GetAttribute("AttackerUserId"))
-	end
-
+local function resolveAttackerFromHumanoid(char, hum)
+	local candidates = {
+		hum and hum:FindFirstChild("creator"),
+		hum and hum:FindFirstChild("LastAttacker"),
+		hum and hum:FindFirstChild("Attacker"),
+		hum and hum:GetAttribute("Creator"),
+		hum and hum:GetAttribute("LastAttacker"),
+		hum and hum:GetAttribute("AttackerUserId"),
+		char and char:FindFirstChild("creator"),
+		char and char:GetAttribute("Creator"),
+		char and char:GetAttribute("LastAttacker"),
+	}
 	for _, cand in ipairs(candidates) do
 		if typeof(cand) == "Instance" then
 			if cand:IsA("ObjectValue") and typeof(cand.Value) == "Instance" and cand.Value:IsA("Player") then
@@ -673,24 +537,17 @@ local function resolveAttackerFromHumanoid(plr, char, hum)
 			return "ENV", nil, cand
 		end
 	end
-
 	return "NONE", nil, nil
 end
 
-local function recordKillEvent(killerUid, victimRec, syncKillerLb)
+local function recordKillEvent(killerUid, victimRec)
 	if not killerUid or not victimRec then return end
 	local killerRec = playerRecords[killerUid]
 	local victimTag = string.format("%s (@%s)", victimRec.displayName, victimRec.name)
 	if killerRec and not killerRec.preAdded then
 		killerRec.sessionKills = (killerRec.sessionKills or 0) + 1
-		if syncKillerLb then
-			local killerPlr = Players:GetPlayerByUserId(killerUid)
-			local lb = killerPlr and readLeaderboardKills(killerPlr)
-			if lb ~= nil then
-				killerRec.lastKills = lb
-			elseif killerRec.lastKills ~= nil then
-				killerRec.lastKills += 1
-			end
+		if killerRec.lastKills ~= nil then
+			killerRec.lastKills += 1
 		end
 		addCombatRow(killerRec, "KILL", victimTag, "Eliminated")
 		enqueueSelectedAlert(killerUid, string.format("%s KILLED %s", killerRec.displayName, victimRec.displayName), C_ORANGE)
@@ -728,26 +585,25 @@ local function bindCharacterDeathTracker(plr)
 			if not victimRec then return end
 
 			victimRec.deaths = (victimRec.deaths or 0) + 1
-			local kind, killerPlr, label = resolveAttackerFromHumanoid(plr, char, hum)
-
+			local kind, killerPlr, label = resolveAttackerFromHumanoid(char, hum)
 			if kind == "PLAYER" and killerPlr then
 				if killerPlr.UserId == plr.UserId then
 					addCombatRow(victimRec, "DEATH", "Self-Kill", "Suicide")
-					enqueueSelectedAlert(plr.UserId, string.format("%s SELF-KILLED", victimRec.displayName), C_DANGER)
+					enqueueSelectedAlert(victimRec.userId, string.format("%s SELF-KILLED", victimRec.displayName), C_DANGER)
 				else
 					recordPlayer(killerPlr, true, false)
-					recordKillEvent(killerPlr.UserId, victimRec, false)
-					enqueueSelectedAlert(plr.UserId, string.format("%s BY %s", victimRec.displayName, killerPlr.DisplayName), C_DANGER)
+					recordKillEvent(killerPlr.UserId, victimRec)
+					enqueueSelectedAlert(victimRec.userId, string.format("%s BY %s", victimRec.displayName, killerPlr.DisplayName), C_DANGER)
 				end
 			elseif kind == "PLAYER_ID" then
 				addCombatRow(victimRec, "DEATH", label or "Player", "By ID")
-				enqueueSelectedAlert(plr.UserId, string.format("%s DIED (%s)", victimRec.displayName, label), C_DANGER)
+				enqueueSelectedAlert(victimRec.userId, string.format("%s DIED", victimRec.displayName), C_DANGER)
 			elseif kind == "ENV" then
 				addCombatRow(victimRec, "DEATH", "Env / " .. tostring(label), "Hazard")
-				enqueueSelectedAlert(plr.UserId, string.format("%s (%s)", victimRec.displayName, label), C_DANGER)
+				enqueueSelectedAlert(victimRec.userId, string.format("%s DIED", victimRec.displayName), C_DANGER)
 			else
-				addCombatRow(victimRec, "DEATH", "Self / Environment", "No creator")
-				enqueueSelectedAlert(plr.UserId, string.format("%s DIED", victimRec.displayName), C_DANGER)
+				addCombatRow(victimRec, "DEATH", "Environment / Self", "No attacker")
+				enqueueSelectedAlert(victimRec.userId, string.format("%s DIED", victimRec.displayName), C_DANGER)
 			end
 		end)
 	end
@@ -765,7 +621,7 @@ for _, plr in ipairs(Players:GetPlayers()) do
 	bindCharacterDeathTracker(plr)
 end
 
--- [1] 상단 노치
+-- [1] 상단 단축화 노치
 local gui = Instance.new("ScreenGui")
 gui.Name = "ValentineDmTestDock"
 gui.ResetOnSpawn = false
@@ -889,7 +745,7 @@ menuBody.BackgroundTransparency = 1
 menuBody.ZIndex = 5
 menuBody.Parent = menuWindow
 
--- [2-A] 2x2 대 메뉴 허브
+-- [2-A] 모던 프리스타일 가로 1줄 허브 (PLAYER | SET)
 local hubFrame = Instance.new("Frame")
 hubFrame.Name = "MainHubFrame"
 hubFrame.Size = UDim2.fromScale(1, 1)
@@ -897,53 +753,52 @@ hubFrame.BackgroundTransparency = 1
 hubFrame.ZIndex = 6
 hubFrame.Parent = menuBody
 
-local hubGrid = Instance.new("UIGridLayout")
-hubGrid.CellPadding = UDim2.fromOffset(10, 10)
-hubGrid.SortOrder = Enum.SortOrder.LayoutOrder
-hubGrid.HorizontalAlignment = Enum.HorizontalAlignment.Center
-hubGrid.VerticalAlignment = Enum.VerticalAlignment.Center
-hubGrid.Parent = hubFrame
+local hubRow = Instance.new("Frame")
+hubRow.Name = "HubRow"
+hubRow.AnchorPoint = Vector2.new(0.5, 0.5)
+hubRow.Position = UDim2.fromScale(0.5, 0.5)
+hubRow.Size = UDim2.new(1, 0, 0, 44)
+hubRow.BackgroundTransparency = 1
+hubRow.ZIndex = 7
+hubRow.Parent = hubFrame
 
-local hubPad = Instance.new("UIPadding")
-hubPad.PaddingTop = UDim.new(0, 16)
-hubPad.PaddingBottom = UDim.new(0, 16)
-hubPad.PaddingLeft = UDim.new(0, 6)
-hubPad.PaddingRight = UDim.new(0, 6)
-hubPad.Parent = hubFrame
+local function makeHubTextBtn(title, anchorX, posX)
+	local btn = styleText(Instance.new("TextButton"), C_WHITE)
+	btn.Name = "Hub_" .. title
+	btn.AnchorPoint = Vector2.new(anchorX, 0.5)
+	btn.Position = UDim2.new(posX, 0, 0.5, 0)
+	btn.Size = UDim2.new(0.5, -12, 1, 0)
+	btn.BackgroundTransparency = 1
+	btn.BorderSizePixel = 0
+	btn.Text = title
+	btn.TextSize = 15
+	btn.Font = Enum.Font.GothamBold
+	btn.AutoButtonColor = false
+	btn.ZIndex = 8
+	btn.Parent = hubRow
 
-local function makeHubBox(title, order, accent)
-	local box = styleText(Instance.new("TextButton"), accent or C_WHITE)
-	box.Name = "Hub_" .. title
-	box.LayoutOrder = order
-	box.BackgroundColor3 = C_PANEL
-	box.BorderSizePixel = 0
-	box.Text = title
-	box.TextSize = 15
-	box.Font = Enum.Font.GothamBold
-	box.ZIndex = 7
-	box.Parent = hubFrame
-	Instance.new("UICorner", box).CornerRadius = UDim.new(0, 14)
-	addHairlineBorder(box, C_BORDER, 0.35)
-	return box
+	btn.MouseEnter:Connect(function()
+		btn.TextColor3 = C_ORANGE
+	end)
+	btn.MouseLeave:Connect(function()
+		btn.TextColor3 = C_WHITE
+	end)
+	return btn
 end
 
-local hubPlayerBtn = makeHubBox("PLAYER", 1, C_WHITE)
-local hubSetBtn = makeHubBox("SET", 2, C_WHITE)
-local hubChatBtn = makeHubBox("CHAT", 3, C_ORANGE)
-local hubSoonBtn = makeHubBox("Soon", 4, C_GRAY)
+local hubPlayerBtn = makeHubTextBtn("PLAYER", 0, 0)
+local hubSetBtn = makeHubTextBtn("SET", 1, 1)
 
-syncHubBadges = function()
-	hubChatBtn.Text = hasUnreadDm and "CHAT  •" or "CHAT"
-	hubChatBtn.TextColor3 = hasUnreadDm and C_ORANGE or C_WHITE
-end
-
-local function syncHubSizes()
-	local w = math.max(240, hubFrame.AbsoluteSize.X - 24)
-	local h = math.max(140, hubFrame.AbsoluteSize.Y - 44)
-	hubGrid.CellSize = UDim2.fromOffset(math.floor((w - 10) * 0.5), math.floor((h - 10) * 0.5))
-end
-
-hubFrame:GetPropertyChangedSignal("AbsoluteSize"):Connect(syncHubSizes)
+local hubDivider = Instance.new("Frame")
+hubDivider.Name = "HubDivider"
+hubDivider.AnchorPoint = Vector2.new(0.5, 0.5)
+hubDivider.Position = UDim2.fromScale(0.5, 0.5)
+hubDivider.Size = UDim2.fromOffset(1, 20)
+hubDivider.BackgroundColor3 = C_BORDER
+hubDivider.BackgroundTransparency = 0.25
+hubDivider.BorderSizePixel = 0
+hubDivider.ZIndex = 8
+hubDivider.Parent = hubRow
 
 local subHeader = Instance.new("Frame")
 subHeader.Name = "SubHeader"
@@ -976,17 +831,17 @@ subTitleLbl.TextXAlignment = Enum.TextXAlignment.Right
 subTitleLbl.ZIndex = 11
 subTitleLbl.Parent = subHeader
 
--- [2-B] SET 메뉴
+-- [2-B] SET 메뉴 (콤팩트 높이 대응)
 local setPanel = Instance.new("Frame")
 setPanel.Name = "SetPanel"
 setPanel.Visible = false
-setPanel.Position = UDim2.fromOffset(0, 32)
-setPanel.Size = UDim2.new(1, 0, 1, -32)
+setPanel.Position = UDim2.fromOffset(0, 30)
+setPanel.Size = UDim2.new(1, 0, 1, -30)
 setPanel.BackgroundTransparency = 1
 setPanel.ZIndex = 6
 setPanel.Parent = menuBody
 
-local TOP_ACTION_H = 36
+local TOP_ACTION_H = 34
 
 local delSelectedBtn = styleText(Instance.new("TextButton"), C_WHITE)
 delSelectedBtn.Name = "DelSelectedToolBtn"
@@ -1057,10 +912,23 @@ local function syncAutoPickupBtn()
 	end
 end
 
+local blackOutBtn = styleText(Instance.new("TextButton"), C_WHITE)
+blackOutBtn.Name = "BlackOutBtn"
+blackOutBtn.Position = UDim2.fromOffset(0, TOP_ACTION_H + 8)
+blackOutBtn.Size = UDim2.new(1, 0, 0, 32)
+blackOutBtn.BackgroundColor3 = C_PANEL
+blackOutBtn.Text = "BLACK OUT"
+blackOutBtn.TextSize = 10
+blackOutBtn.Font = Enum.Font.GothamBold
+blackOutBtn.ZIndex = 7
+blackOutBtn.Parent = setPanel
+Instance.new("UICorner", blackOutBtn).CornerRadius = UDim.new(0, 8)
+addHairlineBorder(blackOutBtn, C_BORDER, 0.35)
+
 local statusLbl = styleText(Instance.new("TextLabel"), C_GRAY)
 statusLbl.Name = "MenuStatus"
-statusLbl.Position = UDim2.fromOffset(0, TOP_ACTION_H + 8)
-statusLbl.Size = UDim2.new(1, 0, 0, 20)
+statusLbl.Position = UDim2.fromOffset(0, TOP_ACTION_H + 44)
+statusLbl.Size = UDim2.new(1, 0, 0, 18)
 statusLbl.BackgroundTransparency = 1
 statusLbl.Text = "READY"
 statusLbl.TextSize = 10
@@ -1070,7 +938,61 @@ statusLbl.TextXAlignment = Enum.TextXAlignment.Left
 statusLbl.ZIndex = 7
 statusLbl.Parent = setPanel
 
--- [2-C] PLAYER 메뉴
+-- [2-C] BLACK OUT 오버레이 (로블록스 상단 메뉴/인셋까지 전부 덮음, 더블탭 해제)
+local blackOutGui = Instance.new("ScreenGui")
+blackOutGui.Name = "ValentineBlackOutGui"
+blackOutGui.ResetOnSpawn = false
+blackOutGui.IgnoreGuiInset = true
+blackOutGui.DisplayOrder = 2147483647
+blackOutGui.ZIndexBehavior = Enum.ZIndexBehavior.Global
+blackOutGui.Enabled = false
+pcall(function() blackOutGui.ScreenInsets = Enum.ScreenInsets.None end)
+pcall(function() blackOutGui.AutoLocalize = false end)
+local boParentOk = pcall(function() blackOutGui.Parent = CoreGui end)
+if not boParentOk then
+	blackOutGui.Parent = playerGui
+end
+
+local blackOutBg = Instance.new("TextButton")
+blackOutBg.Name = "BlackOutCover"
+blackOutBg.AnchorPoint = Vector2.new(0.5, 0.5)
+blackOutBg.Position = UDim2.fromScale(0.5, 0.5)
+blackOutBg.Size = UDim2.new(1.3, 0, 1.3, 180)
+blackOutBg.BackgroundColor3 = C_BLACK
+blackOutBg.BorderSizePixel = 0
+blackOutBg.Text = ""
+blackOutBg.AutoButtonColor = false
+blackOutBg.ZIndex = 100
+blackOutBg.Parent = blackOutGui
+
+local blackOutLbl = styleText(Instance.new("TextLabel"), C_DARK_TEXT)
+blackOutLbl.Name = "BlackOutTitle"
+blackOutLbl.AnchorPoint = Vector2.new(0.5, 0.5)
+blackOutLbl.Position = UDim2.fromScale(0.5, 0.5)
+blackOutLbl.Size = UDim2.new(0.8, 0, 0, 48)
+blackOutLbl.BackgroundTransparency = 1
+blackOutLbl.Text = "V a l e n t i n e"
+blackOutLbl.TextSize = 22
+blackOutLbl.Font = Enum.Font.GothamMedium
+blackOutLbl.ZIndex = 101
+blackOutLbl.Parent = blackOutBg
+
+blackOutBtn.Activated:Connect(function()
+	lastBlackoutTap = 0
+	blackOutGui.Enabled = true
+end)
+
+blackOutBg.Activated:Connect(function()
+	local now = os.clock()
+	if now - lastBlackoutTap <= 0.4 then
+		blackOutGui.Enabled = false
+		lastBlackoutTap = 0
+	else
+		lastBlackoutTap = now
+	end
+end)
+
+-- [2-D] PLAYER 메뉴 (확장 높이 적용)
 local playerPanel = Instance.new("Frame")
 playerPanel.Name = "PlayerPanel"
 playerPanel.Visible = false
@@ -1247,7 +1169,7 @@ local inspectSelBadge = styleText(Instance.new("TextLabel"), C_ORANGE)
 inspectSelBadge.Name = "SelectedBadge"
 inspectSelBadge.AnchorPoint = Vector2.new(1, 0)
 inspectSelBadge.Position = UDim2.new(1, -62, 0, 9)
-inspectSelBadge.Size = UDim2.fromOffset(30, 18)
+inspectSelBadge.Size = UDim2.fromOffset(52, 18)
 inspectSelBadge.BackgroundTransparency = 1
 inspectSelBadge.Text = "SEL"
 inspectSelBadge.TextSize = 9
@@ -1438,347 +1360,6 @@ logListLayout.Padding = UDim.new(0, 2)
 logListLayout.SortOrder = Enum.SortOrder.LayoutOrder
 logListLayout.Parent = combatRowsHolder
 
--- [2-D] CHAT 백업 메뉴 (단일 필터 ALL/CHAT/DM + 중복 플레이어 필터)
-local chatPanel = Instance.new("Frame")
-chatPanel.Name = "ChatPanel"
-chatPanel.Visible = false
-chatPanel.Position = UDim2.fromOffset(0, 32)
-chatPanel.Size = UDim2.new(1, 0, 1, -32)
-chatPanel.BackgroundTransparency = 1
-chatPanel.ZIndex = 6
-chatPanel.Parent = menuBody
-
-local chatFilterBar = Instance.new("Frame")
-chatFilterBar.Position = UDim2.fromOffset(0, 0)
-chatFilterBar.Size = UDim2.new(1, 0, 0, 22)
-chatFilterBar.BackgroundColor3 = C_BLACK
-chatFilterBar.BorderSizePixel = 0
-chatFilterBar.ZIndex = 7
-chatFilterBar.Parent = chatPanel
-Instance.new("UICorner", chatFilterBar).CornerRadius = UDim.new(0, 6)
-addHairlineBorder(chatFilterBar, C_BORDER, 0.4)
-
-local function makeChatModeBtn(text, idx, modeKey)
-	local b = styleText(Instance.new("TextButton"), C_GRAY)
-	b.Position = UDim2.new((1/3) * idx, 2, 0, 2)
-	b.Size = UDim2.new(1/3, -3, 1, -4)
-	b.BackgroundColor3 = C_BLACK
-	b.Text = text
-	b.TextSize = 8
-	b.Font = Enum.Font.GothamBold
-	b.ZIndex = 8
-	b.Parent = chatFilterBar
-	Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
-	b.Activated:Connect(function()
-		chatMode = modeKey
-		if modeKey == "ALL" then
-			table.clear(chatPlayerFilterUids)
-		end
-		refreshChatView()
-	end)
-	return b
-end
-
-local chatAllBtn = makeChatModeBtn("ALL", 0, "ALL")
-local chatMsgBtn = makeChatModeBtn("CHAT", 1, "CHAT")
-local chatDmBtn = makeChatModeBtn("DM", 2, "DM")
-
-local chatSplitSearch = Instance.new("Frame")
-chatSplitSearch.Position = UDim2.fromOffset(0, 26)
-chatSplitSearch.Size = UDim2.new(1, 0, 0, 22)
-chatSplitSearch.BackgroundTransparency = 1
-chatSplitSearch.ZIndex = 7
-chatSplitSearch.Parent = chatPanel
-
-local chatSearchBox = Instance.new("TextBox")
-chatSearchBox.Position = UDim2.new(0, 0, 0, 0)
-chatSearchBox.Size = UDim2.new(0.56, -3, 1, 0)
-chatSearchBox.BackgroundColor3 = C_BLACK
-chatSearchBox.BorderSizePixel = 0
-chatSearchBox.ClearTextOnFocus = false
-chatSearchBox.PlaceholderText = "Search all..."
-chatSearchBox.PlaceholderColor3 = C_GRAY
-chatSearchBox.Text = ""
-chatSearchBox.TextColor3 = C_WHITE
-chatSearchBox.TextSize = 9
-chatSearchBox.Font = Enum.Font.GothamMedium
-chatSearchBox.TextXAlignment = Enum.TextXAlignment.Left
-chatSearchBox.ZIndex = 8
-chatSearchBox.Parent = chatSplitSearch
-Instance.new("UICorner", chatSearchBox).CornerRadius = UDim.new(0, 6)
-addHairlineBorder(chatSearchBox, C_BORDER, 0.3)
-
-local chatSearchPad = Instance.new("UIPadding")
-chatSearchPad.PaddingLeft = UDim.new(0, 8)
-chatSearchPad.PaddingRight = UDim.new(0, 6)
-chatSearchPad.Parent = chatSearchBox
-
-local chatPlayerFilterBtn = styleText(Instance.new("TextButton"), C_WHITE)
-chatPlayerFilterBtn.Position = UDim2.new(0.56, 3, 0, 0)
-chatPlayerFilterBtn.Size = UDim2.new(0.44, -3, 1, 0)
-chatPlayerFilterBtn.BackgroundColor3 = C_PANEL
-chatPlayerFilterBtn.Text = "PLAYERS (0)"
-chatPlayerFilterBtn.TextSize = 8
-chatPlayerFilterBtn.Font = Enum.Font.GothamBold
-chatPlayerFilterBtn.ZIndex = 8
-chatPlayerFilterBtn.Parent = chatSplitSearch
-Instance.new("UICorner", chatPlayerFilterBtn).CornerRadius = UDim.new(0, 6)
-addHairlineBorder(chatPlayerFilterBtn, C_BORDER, 0.35)
-
-local chatPlayerPicker = Instance.new("ScrollingFrame")
-chatPlayerPicker.Name = "ChatPlayerPicker"
-chatPlayerPicker.Visible = false
-chatPlayerPicker.Position = UDim2.fromOffset(0, 52)
-chatPlayerPicker.Size = UDim2.new(1, 0, 0, 106)
-chatPlayerPicker.BackgroundColor3 = C_PANEL
-chatPlayerPicker.BorderSizePixel = 0
-chatPlayerPicker.ScrollBarThickness = 3
-chatPlayerPicker.ScrollBarImageColor3 = C_GRAY
-chatPlayerPicker.CanvasSize = UDim2.fromOffset(0, 0)
-chatPlayerPicker.ZIndex = 20
-chatPlayerPicker.Parent = chatPanel
-Instance.new("UICorner", chatPlayerPicker).CornerRadius = UDim.new(0, 8)
-addHairlineBorder(chatPlayerPicker, C_ORANGE, 0.25)
-
-local pickerGrid = Instance.new("UIGridLayout")
-pickerGrid.CellPadding = UDim2.fromOffset(4, 4)
-pickerGrid.CellSize = UDim2.fromOffset(120, 22)
-pickerGrid.SortOrder = Enum.SortOrder.LayoutOrder
-pickerGrid.Parent = chatPlayerPicker
-
-local pickerPad = Instance.new("UIPadding")
-pickerPad.PaddingTop = UDim.new(0, 4)
-pickerPad.PaddingBottom = UDim.new(0, 4)
-pickerPad.PaddingLeft = UDim.new(0, 4)
-pickerPad.PaddingRight = UDim.new(0, 4)
-pickerPad.Parent = chatPlayerPicker
-
-local dmScroll = Instance.new("ScrollingFrame")
-dmScroll.Position = UDim2.fromOffset(0, 52)
-dmScroll.Size = UDim2.new(1, 0, 1, -52)
-dmScroll.BackgroundColor3 = C_BLACK
-dmScroll.BorderSizePixel = 0
-dmScroll.ScrollBarThickness = 3
-dmScroll.ScrollBarImageColor3 = C_GRAY
-dmScroll.CanvasSize = UDim2.fromOffset(0, 0)
-dmScroll.ZIndex = 7
-dmScroll.Parent = chatPanel
-Instance.new("UICorner", dmScroll).CornerRadius = UDim.new(0, 9)
-addHairlineBorder(dmScroll, C_BORDER, 0.35)
-
-local dmEmptyLbl = styleText(Instance.new("TextLabel"), C_GRAY)
-dmEmptyLbl.Name = "EmptyLabel"
-dmEmptyLbl.Size = UDim2.new(1, 0, 0, 28)
-dmEmptyLbl.BackgroundTransparency = 1
-dmEmptyLbl.Text = "NO MESSAGES"
-dmEmptyLbl.TextSize = 9
-dmEmptyLbl.Font = Enum.Font.GothamBold
-dmEmptyLbl.Visible = false
-dmEmptyLbl.ZIndex = 8
-dmEmptyLbl.Parent = dmScroll
-
-local function countActivePlayerFilters()
-	local n = 0
-	for _, on in pairs(chatPlayerFilterUids) do
-		if on then n += 1 end
-	end
-	return n
-end
-
-local function rebuildChatPlayerPicker()
-	for _, child in ipairs(chatPlayerPicker:GetChildren()) do
-		if child:IsA("TextButton") then
-			child:Destroy()
-		end
-	end
-
-	local list = {}
-	for _, rec in pairs(playerRecords) do
-		table.insert(list, rec)
-	end
-	table.sort(list, function(a, b)
-		if (a.online == true) ~= (b.online == true) then return a.online == true end
-		return string.lower(a.displayName) < string.lower(b.displayName)
-	end)
-
-	local w = math.max(180, chatPlayerPicker.AbsoluteSize.X - 12)
-	local cellW = math.floor((w - 4) * 0.5)
-	pickerGrid.CellSize = UDim2.fromOffset(cellW, 22)
-
-	for i, rec in ipairs(list) do
-		local active = chatPlayerFilterUids[rec.userId] == true
-		local btn = styleText(Instance.new("TextButton"), active and C_BLACK or getPlayerColor(rec.userId, rec.displayName))
-		btn.LayoutOrder = i
-		btn.BackgroundColor3 = active and C_ORANGE or C_BLACK
-		btn.Text = (active and "✓ " or "") .. rec.displayName
-		btn.TextSize = 8
-		btn.Font = Enum.Font.GothamBold
-		btn.TextTruncate = Enum.TextTruncate.AtEnd
-		btn.ZIndex = 21
-		btn.Parent = chatPlayerPicker
-		Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 5)
-		btn.Activated:Connect(function()
-			if chatPlayerFilterUids[rec.userId] then
-				chatPlayerFilterUids[rec.userId] = nil
-			else
-				chatPlayerFilterUids[rec.userId] = true
-			end
-			rebuildChatPlayerPicker()
-			refreshChatView()
-		end)
-	end
-
-	local rows = math.ceil(#list * 0.5)
-	chatPlayerPicker.CanvasSize = UDim2.fromOffset(0, rows * 26 + 8)
-end
-
-chatPlayerFilterBtn.Activated:Connect(function()
-	chatPlayerPickerOpen = not chatPlayerPickerOpen
-	chatPlayerPicker.Visible = chatPlayerPickerOpen
-	if chatPlayerPickerOpen then
-		rebuildChatPlayerPicker()
-		dmScroll.Position = UDim2.fromOffset(0, 162)
-		dmScroll.Size = UDim2.new(1, 0, 1, -162)
-	else
-		dmScroll.Position = UDim2.fromOffset(0, 52)
-		dmScroll.Size = UDim2.new(1, 0, 1, -52)
-	end
-end)
-
-local function syncChatFilterButtons()
-	local pCount = countActivePlayerFilters()
-	chatPlayerFilterBtn.Text = (pCount > 0) and string.format("PLAYERS (%d)", pCount) or "PLAYERS"
-	chatPlayerFilterBtn.BackgroundColor3 = (pCount > 0) and C_ORANGE or C_PANEL
-	chatPlayerFilterBtn.TextColor3 = (pCount > 0) and C_BLACK or C_WHITE
-
-	local map = {
-		{ chatAllBtn, "ALL" },
-		{ chatMsgBtn, "CHAT" },
-		{ chatDmBtn, "DM" },
-	}
-	for _, entry in ipairs(map) do
-		local btn, key = entry[1], entry[2]
-		local on = (chatMode == key)
-		btn.BackgroundColor3 = on and C_ORANGE or C_BLACK
-		btn.TextColor3 = on and C_BLACK or C_GRAY
-	end
-end
-
-refreshChatView = function()
-	pruneInvalidChatLogs()
-	syncChatFilterButtons()
-
-	for _, child in ipairs(dmScroll:GetChildren()) do
-		if child ~= dmEmptyLbl and (child:IsA("Frame") or child:IsA("TextLabel")) then
-			child:Destroy()
-		end
-	end
-
-	local pFilterActive = countActivePlayerFilters() > 0
-	local q = string.lower(string.match(chatSearchQuery or "", "^%s*(.-)%s*$") or "")
-	local filtered = {}
-
-	for _, item in ipairs(chatLogs) do
-		local okKind = (chatMode == "ALL") or (item.kind == chatMode)
-		local okPlayer = (not pFilterActive) or (item.userId > 0 and chatPlayerFilterUids[item.userId] == true)
-		local okQuery = (q == "")
-			or string.find(string.lower(item.sender), q, 1, true)
-			or string.find(string.lower(item.text), q, 1, true)
-			or string.find(string.lower(item.time), q, 1, true)
-
-		if okKind and okPlayer and okQuery then
-			table.insert(filtered, item)
-		end
-	end
-
-	local availW = math.max(200, dmScroll.AbsoluteSize.X - 16)
-	local totalH = 8
-
-	for i, item in ipairs(filtered) do
-		local isExp = expandedChatIds[item.id] == true
-		local rowH = isExp and 54 or 24
-		local playerColor = item.color or getPlayerColor(item.userId, item.sender)
-
-		local row = Instance.new("Frame")
-		row.LayoutOrder = i
-		row.Position = UDim2.fromOffset(4, totalH - 4)
-		row.Size = UDim2.new(1, -12, 0, rowH)
-		row.BackgroundColor3 = (i % 2 == 1) and C_PANEL or C_BLACK
-		row.BorderSizePixel = 0
-		row.ZIndex = 8
-		row.Parent = dmScroll
-		Instance.new("UICorner", row).CornerRadius = UDim.new(0, 5)
-		if item.kind == "DM" then
-			addHairlineBorder(row, C_ORANGE, 0.35)
-		end
-
-		local timeLbl = styleText(Instance.new("TextLabel"), C_GRAY)
-		timeLbl.Position = UDim2.fromOffset(6, 3)
-		timeLbl.Size = UDim2.fromOffset(48, 16)
-		timeLbl.BackgroundTransparency = 1
-		timeLbl.Text = item.time
-		timeLbl.TextSize = 8
-		timeLbl.Font = Enum.Font.GothamMedium
-		timeLbl.TextXAlignment = Enum.TextXAlignment.Left
-		timeLbl.ZIndex = 9
-		timeLbl.Parent = row
-
-		local senderLbl = styleText(Instance.new("TextLabel"), playerColor)
-		senderLbl.Position = UDim2.fromOffset(56, 3)
-		senderLbl.Size = UDim2.fromOffset(78, 16)
-		senderLbl.BackgroundTransparency = 1
-		senderLbl.Text = (item.kind == "DM") and ("DM " .. item.sender) or item.sender
-		senderLbl.TextSize = 8
-		senderLbl.Font = Enum.Font.GothamBold
-		senderLbl.TextTruncate = Enum.TextTruncate.AtEnd
-		senderLbl.TextXAlignment = Enum.TextXAlignment.Left
-		senderLbl.ZIndex = 9
-		senderLbl.Parent = row
-
-		local bodyLbl = styleText(Instance.new("TextLabel"), C_WHITE)
-		bodyLbl.Position = UDim2.fromOffset(138, 3)
-		bodyLbl.Size = UDim2.new(1, -144, 0, isExp and 46 or 16)
-		bodyLbl.BackgroundTransparency = 1
-		bodyLbl.Text = item.text
-		bodyLbl.TextSize = 8
-		bodyLbl.Font = Enum.Font.GothamMedium
-		bodyLbl.TextWrapped = isExp
-		bodyLbl.TextTruncate = isExp and Enum.TextTruncate.None or Enum.TextTruncate.AtEnd
-		bodyLbl.TextXAlignment = Enum.TextXAlignment.Left
-		bodyLbl.TextYAlignment = isExp and Enum.TextYAlignment.Top or Enum.TextYAlignment.Center
-		bodyLbl.ZIndex = 9
-		bodyLbl.Parent = row
-
-		local clickBtn = Instance.new("TextButton")
-		clickBtn.Size = UDim2.fromScale(1, 1)
-		clickBtn.BackgroundTransparency = 1
-		clickBtn.Text = ""
-		clickBtn.ZIndex = 10
-		clickBtn.Parent = row
-		clickBtn.Activated:Connect(function()
-			expandedChatIds[item.id] = (not isExp) or nil
-			refreshChatView()
-		end)
-
-		totalH += rowH + 2
-	end
-
-	if #filtered == 0 then
-		dmEmptyLbl.Visible = true
-		dmScroll.CanvasSize = UDim2.fromOffset(0, 36)
-	else
-		dmEmptyLbl.Visible = false
-		dmScroll.CanvasSize = UDim2.fromOffset(availW, totalH)
-	end
-end
-
-chatSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
-	chatSearchQuery = chatSearchBox.Text or ""
-	if expanded and activeMainTab == "CHAT" then
-		refreshChatView()
-	end
-end)
-
 local function closeInspectCard()
 	activeInspectUid = nil
 	combatSearchQuery = ""
@@ -1824,6 +1405,11 @@ local function rebuildPlayerList()
 	end
 
 	table.sort(list, function(a, b)
+		local aFriend = a.isFriend == true
+		local bFriend = b.isFriend == true
+		if aFriend ~= bFriend then
+			return aFriend
+		end
 		local aOnline = a.online == true
 		local bOnline = b.online == true
 		if aOnline ~= bOnline then
@@ -1847,6 +1433,7 @@ local function rebuildPlayerList()
 
 	for i, rec in ipairs(list) do
 		local isSel = selectedUids[rec.userId] == true
+		local isFriend = rec.isFriend == true
 
 		local card = Instance.new("Frame")
 		card.LayoutOrder = i
@@ -1855,7 +1442,11 @@ local function rebuildPlayerList()
 		card.ZIndex = 7
 		card.Parent = listScroll
 		Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
-		addHairlineBorder(card, isSel and C_ORANGE or (rec.online and C_BORDER or Color3.fromRGB(52, 52, 58)), isSel and 0.1 or 0.45)
+		addHairlineBorder(
+			card,
+			isFriend and C_ONLINE or (isSel and C_ORANGE or (rec.online and C_BORDER or Color3.fromRGB(52, 52, 58))),
+			(isFriend or isSel) and 0.1 or 0.45
+		)
 
 		local selectBtn = Instance.new("TextButton")
 		selectBtn.Size = UDim2.new(1, -48, 1, 0)
@@ -1894,17 +1485,17 @@ local function rebuildPlayerList()
 		dot.AnchorPoint = Vector2.new(1, 0.5)
 		dot.Position = UDim2.new(1, -4, 0, 16)
 		dot.Size = UDim2.fromOffset(7, 7)
-		dot.BackgroundColor3 = rec.online and C_ONLINE or (rec.preAdded and C_ORANGE or C_GRAY)
+		dot.BackgroundColor3 = isFriend and C_ONLINE or (rec.online and C_ONLINE or (rec.preAdded and C_ORANGE or C_GRAY))
 		dot.BorderSizePixel = 0
 		dot.ZIndex = 10
 		dot.Parent = selectBtn
 		Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
 
-		local nameLbl = styleText(Instance.new("TextLabel"), isSel and C_ORANGE or (rec.online and C_WHITE or C_GRAY))
+		local nameLbl = styleText(Instance.new("TextLabel"), isFriend and C_ONLINE or (isSel and C_ORANGE or (rec.online and C_WHITE or C_GRAY)))
 		nameLbl.Position = UDim2.fromOffset(54, 7)
 		nameLbl.Size = UDim2.new(1, -70, 0, 18)
 		nameLbl.BackgroundTransparency = 1
-		nameLbl.Text = rec.displayName
+		nameLbl.Text = isFriend and ("★ " .. rec.displayName) or rec.displayName
 		nameLbl.TextSize = 11
 		nameLbl.Font = Enum.Font.GothamBold
 		nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
@@ -2012,6 +1603,23 @@ preAddBtn.Activated:Connect(function()
 	end)
 end)
 
+local function animateMenuHeight(targetH)
+	if not expanded then return end
+	tweenToken += 1
+	local myToken = tweenToken
+	if activeTween then
+		activeTween:Cancel()
+		activeTween = nil
+	end
+	local w = getDockWidth()
+	activeTween = TweenService:Create(
+		menuWindow,
+		TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out),
+		{ Size = UDim2.fromOffset(w, targetH) }
+	)
+	activeTween:Play()
+end
+
 local function switchMainTab(tab)
 	activeMainTab = tab
 	local isHub = (tab == "HUB")
@@ -2019,36 +1627,35 @@ local function switchMainTab(tab)
 	subHeader.Visible = not isHub
 	playerPanel.Visible = (tab == "PLAYER")
 	setPanel.Visible = (tab == "SET")
-	chatPanel.Visible = (tab == "CHAT")
 
 	if isHub then
 		closeInspectCard()
 		subTitleLbl.Text = ""
-		syncHubSizes()
 	elseif tab == "PLAYER" then
 		subTitleLbl.Text = "PLAYER"
 		closeInspectCard()
 		rebuildPlayerList()
 	elseif tab == "SET" then
 		subTitleLbl.Text = "SET"
-	elseif tab == "CHAT" then
-		subTitleLbl.Text = "CHAT"
-		hasUnreadDm = false
-		chatPlayerPickerOpen = false
-		chatPlayerPicker.Visible = false
-		dmScroll.Position = UDim2.fromOffset(0, 52)
-		dmScroll.Size = UDim2.new(1, 0, 1, -52)
-		syncHubBadges()
-		syncGameChatFeed()
-		refreshChatView()
+	end
+
+	if expanded then
+		animateMenuHeight(getTargetMenuHeight(tab))
 	end
 end
 
 hubPlayerBtn.Activated:Connect(function() switchMainTab("PLAYER") end)
 hubSetBtn.Activated:Connect(function() switchMainTab("SET") end)
-hubChatBtn.Activated:Connect(function() switchMainTab("CHAT") end)
-hubSoonBtn.Activated:Connect(function() end)
-backToHubBtn.Activated:Connect(function() switchMainTab("HUB") end)
+
+-- 디테일 카드가 열려 있으면 HUB가 아닌 PLAYER 목록으로 복귀
+backToHubBtn.Activated:Connect(function()
+	if activeMainTab == "PLAYER" and inspectCard.Visible then
+		closeInspectCard()
+		return
+	end
+	switchMainTab("HUB")
+end)
+
 inspectCloseBtn.Activated:Connect(closeInspectCard)
 
 combatSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
@@ -2081,9 +1688,24 @@ function refreshInspectCard()
 		syncLeaderboardDelta(rec, livePlr)
 	end
 
-	inspectDot.BackgroundColor3 = rec.online and C_ONLINE or (rec.preAdded and C_ORANGE or C_GRAY)
+	inspectDot.BackgroundColor3 = rec.isFriend and C_ONLINE or (rec.online and C_ONLINE or (rec.preAdded and C_ORANGE or C_GRAY))
 	inspectNameLbl.Text = rec.displayName
-	inspectSelBadge.Visible = (selectedUids[rec.userId] == true)
+	if rec.isFriend and selectedUids[rec.userId] then
+		inspectSelBadge.Text = "FRIEND·SEL"
+		inspectSelBadge.TextColor3 = C_ONLINE
+		inspectSelBadge.Visible = true
+	elseif rec.isFriend then
+		inspectSelBadge.Text = "FRIEND"
+		inspectSelBadge.TextColor3 = C_ONLINE
+		inspectSelBadge.Visible = true
+	elseif selectedUids[rec.userId] then
+		inspectSelBadge.Text = "SEL"
+		inspectSelBadge.TextColor3 = C_ORANGE
+		inspectSelBadge.Visible = true
+	else
+		inspectSelBadge.Visible = false
+	end
+
 	inspectSubLbl.Text = rec.preAdded
 		and string.format("PRE-ADDED  ·  #%d", rec.userId)
 		or string.format("@%s  ·  #%d", rec.name, rec.userId)
@@ -2365,7 +1987,7 @@ local function setMenuExpanded(open)
 	end
 
 	local w = getDockWidth()
-	local targetH = getMenuHeight()
+	local targetH = getTargetMenuHeight("HUB")
 	dock.Size = UDim2.fromOffset(w, BAR_H)
 	menuWindow.Position = UDim2.new(0.5, 0, 0, BAR_H + MENU_GAP)
 	menuGui.Enabled = true
@@ -2407,21 +2029,19 @@ centerBtn.Activated:Connect(function()
 	end
 end)
 
+-- [7] 비공개 채팅(DM) 상단 노치 알림만 유지
 local hookedChannels = {}
 local function hookTextChatMessage(msg)
 	if not msg then return end
 	local src = msg.TextSource
 	if not src then return end
-
 	local uid = tonumber(src.UserId) or 0
-	if uid <= 0 then return end
-
-	local plr = Players:GetPlayerByUserId(uid)
-	local sender = (plr and plr.DisplayName) or src.Name
-	if not sender or sender == "" then return end
-
-	local kind = (uid ~= player.UserId and isPrivateChannel(msg)) and "DM" or "CHAT"
-	pushPlayerMessage(msg.Text or "", uid, sender, kind)
+	if uid <= 0 or uid == player.UserId then return end
+	if isPrivateChannel(msg) then
+		local plr = Players:GetPlayerByUserId(uid)
+		local sender = (plr and plr.DisplayName) or src.Name
+		enqueueAlert(string.format("DM %s", sender), C_ORANGE)
+	end
 end
 
 local function bindTextChannel(ch)
@@ -2437,13 +2057,6 @@ end
 pcall(function()
 	if TextChatService.MessageReceived then
 		TextChatService.MessageReceived:Connect(hookTextChatMessage)
-	end
-	if TextChatService.SendingMessage then
-		TextChatService.SendingMessage:Connect(function(msg)
-			if not msg then return end
-			local kind = isPrivateChannel(msg) and "DM" or "CHAT"
-			pushPlayerMessage(msg.Text or "", player.UserId, player.DisplayName, kind)
-		end)
 	end
 	local channels = TextChatService:FindFirstChild("TextChannels")
 	if channels then
@@ -2461,23 +2074,29 @@ pcall(function()
 		onMsg.OnClientEvent:Connect(function(data)
 			if type(data) ~= "table" then return end
 			local uid = tonumber(data.SpeakerUserId) or 0
-			if uid <= 0 then return end
-
-			local plr = Players:GetPlayerByUserId(uid)
-			local sender = (plr and plr.DisplayName) or tostring(data.FromSpeaker or "")
-			if sender == "" then return end
-
+			if uid <= 0 or uid == player.UserId then return end
 			local ch = string.lower(tostring(data.ChannelName or data.OriginalChannel or ""))
-			local kind = (uid ~= player.UserId and (string.find(ch, "whisper", 1, true) or string.find(ch, "dm", 1, true))) and "DM" or "CHAT"
-			pushPlayerMessage(tostring(data.Message or ""), uid, sender, kind)
+			if string.find(ch, "whisper", 1, true) or string.find(ch, "dm", 1, true) or string.find(ch, "private", 1, true) then
+				local plr = Players:GetPlayerByUserId(uid)
+				local sender = (plr and plr.DisplayName) or tostring(data.FromSpeaker or uid)
+				enqueueAlert(string.format("DM %s", sender), C_ORANGE)
+			end
 		end)
+	end
+end)
+
+-- [8] 블러 및 구석 상점 배너 주기적 정리
+task.spawn(function()
+	while not isDestroyed do
+		pcall(scrubBlurEffects)
+		pcall(function() hideCornerShopCards(playerGui) end)
+		task.wait(1.5)
 	end
 end)
 
 local acc = 0
 local scanAcc = 0
 local inspectAcc = 0
-local chatSyncAcc = 0
 RunService.RenderStepped:Connect(function(dt)
 	if isDestroyed then return end
 
@@ -2506,12 +2125,6 @@ RunService.RenderStepped:Connect(function(dt)
 		end
 	end
 
-	chatSyncAcc += dt
-	if chatSyncAcc >= 1.5 then
-		chatSyncAcc = 0
-		syncGameChatFeed()
-	end
-
 	scanAcc += dt
 	if scanAcc >= 0.35 and autoPickupEnabled then
 		scanAcc = 0
@@ -2530,8 +2143,6 @@ RunService.RenderStepped:Connect(function(dt)
 	end
 end)
 
-syncGameChatFeed()
-syncHubBadges()
 syncAutoPickupBtn()
 refreshCountBar()
 refreshMetrics()
