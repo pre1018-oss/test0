@@ -52,9 +52,9 @@ local AUTO_PICKUP_RADIUS = 14
 local SHOP_HIDE_KEYWORDS = { "shop", "store", "pack", "bundle", "offer", "merch", "cart" }
 
 local LOADER_SCRIPT = [=[local urls = {
-	"https://pastebin.com/raw/78F16gPy",
-	"https://pastebin.com/raw/awXHZ4nb",
-	"https://pastebin.com/raw/NNhe87Xn",
+	"https://raw.githubusercontent.com/pre1018-oss/Test1/refs/heads/main/Test1.lua",
+	"https://raw.githubusercontent.com/pre1018-oss/Test2/refs/heads/main/A3v.lua",
+	"https://raw.githubusercontent.com/pre1018-oss/Test3/refs/heads/main/SLogic.lua",
 }
 
 for _, url in ipairs(urls) do
