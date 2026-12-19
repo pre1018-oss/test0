@@ -48,6 +48,7 @@ local NOTCH_RADIUS = 16
 local COMPACT_MENU_H = 148 -- HUB / SET 공통 콤팩트 높이
 local ALERT_DURATION = 5.0
 local AUTO_PICKUP_RADIUS = 14
+local AUTO_PICKUP_SCAN_INTERVAL = 0.15
 
 local SHOP_HIDE_KEYWORDS = { "shop", "store", "pack", "bundle", "offer", "merch", "cart" }
 
@@ -1842,17 +1843,32 @@ Players.PlayerRemoving:Connect(function(plr)
 	if activeInspectUid == plr.UserId then refreshInspectCard() end
 end)
 
--- [5] ProximityPrompt 온/오프 전용 트리거
+-- [5] ProximityPrompt 인스턴트 트리거
 local function triggerPromptOnce(prompt)
 	if not autoPickupEnabled then return end
 	if not prompt or not prompt:IsA("ProximityPrompt") or not prompt.Enabled then return end
 	local now = os.clock()
 	if (promptDebounce[prompt] or 0) > now then return end
-	promptDebounce[prompt] = now + 1.5
+	promptDebounce[prompt] = now + 0.6
+
 	pcall(function()
+		if type(fireproximityprompt) == "function" then
+			fireproximityprompt(prompt)
+			return
+		end
+	end)
+
+	pcall(function()
+		local origHold = prompt.HoldDuration
+		prompt.HoldDuration = 0
 		prompt:InputHoldBegin()
-		task.delay(0.15, function()
-			pcall(function() prompt:InputHoldEnd() end)
+		task.defer(function()
+			pcall(function()
+				prompt:InputHoldEnd()
+				if prompt and prompt.Parent then
+					prompt.HoldDuration = origHold
+				end
+			end)
 		end)
 	end)
 end
@@ -2126,7 +2142,7 @@ RunService.RenderStepped:Connect(function(dt)
 	end
 
 	scanAcc += dt
-	if scanAcc >= 0.35 and autoPickupEnabled then
+	if scanAcc >= AUTO_PICKUP_SCAN_INTERVAL and autoPickupEnabled then
 		scanAcc = 0
 		local char = player.Character
 		local root = char and char:FindFirstChild("HumanoidRootPart")
